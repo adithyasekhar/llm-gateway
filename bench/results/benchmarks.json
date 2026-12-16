@@ -1,0 +1,125 @@
+{
+  "machine": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.10",
+    "cpu_count": 8
+  },
+  "notes": "Single uvicorn worker, in-process Redis (fakeredis), load generator on the same machine.",
+  "overhead_sequential": {
+    "route": "echo",
+    "requests": 500,
+    "concurrency": 1,
+    "success_rate": 1.0,
+    "throughput_rps": 208.6,
+    "p50_ms": 4.5,
+    "p95_ms": 6.1,
+    "p99_ms": 6.9,
+    "mean_ms": 4.7,
+    "served_by": {
+      "echo/echo": 500
+    },
+    "transport_errors": 0,
+    "upstream_attempts_on_failing_target": 0
+  },
+  "overhead_concurrent": {
+    "route": "echo",
+    "requests": 3000,
+    "concurrency": 32,
+    "success_rate": 0.9997,
+    "throughput_rps": 201.2,
+    "p50_ms": 111.8,
+    "p95_ms": 427.0,
+    "p99_ms": 667.0,
+    "mean_ms": 154.4,
+    "served_by": {
+      "echo/echo": 2999
+    },
+    "transport_errors": 1,
+    "upstream_attempts_on_failing_target": 0
+  },
+  "flaky": [
+    {
+      "route": "flaky-no-fallback",
+      "requests": 3000,
+      "concurrency": 16,
+      "success_rate": 0.7063,
+      "throughput_rps": 322.2,
+      "p50_ms": 46.7,
+      "p95_ms": 75.4,
+      "p99_ms": 106.3,
+      "mean_ms": 47.8,
+      "served_by": {
+        "flaky/echo": 2119
+      },
+      "transport_errors": 0,
+      "upstream_attempts_on_failing_target": 3000
+    },
+    {
+      "route": "flaky-retry",
+      "requests": 3000,
+      "concurrency": 16,
+      "success_rate": 0.9093,
+      "throughput_rps": 304.2,
+      "p50_ms": 38.7,
+      "p95_ms": 110.8,
+      "p99_ms": 133.4,
+      "mean_ms": 51.3,
+      "served_by": {
+        "flaky/echo": 2728
+      },
+      "transport_errors": 0,
+      "upstream_attempts_on_failing_target": 3887
+    },
+    {
+      "route": "flaky-fallback",
+      "requests": 3000,
+      "concurrency": 16,
+      "success_rate": 1.0,
+      "throughput_rps": 301.6,
+      "p50_ms": 39.4,
+      "p95_ms": 109.6,
+      "p99_ms": 134.1,
+      "mean_ms": 51.5,
+      "served_by": {
+        "flaky/echo": 2726,
+        "backup/echo": 274
+      },
+      "transport_errors": 0,
+      "upstream_attempts_on_failing_target": 3877
+    }
+  ],
+  "outage": {
+    "breaker_off": {
+      "route": "outage-fallback",
+      "requests": 300,
+      "concurrency": 8,
+      "success_rate": 1.0,
+      "throughput_rps": 7.7,
+      "p50_ms": 1021.6,
+      "p95_ms": 1046.7,
+      "p99_ms": 1079.3,
+      "mean_ms": 1021.9,
+      "served_by": {
+        "backup/echo": 300
+      },
+      "transport_errors": 0,
+      "upstream_attempts_on_failing_target": 300
+    },
+    "breaker_on": {
+      "route": "outage-fallback",
+      "requests": 300,
+      "concurrency": 8,
+      "success_rate": 1.0,
+      "throughput_rps": 137.5,
+      "p50_ms": 26.5,
+      "p95_ms": 55.3,
+      "p99_ms": 1043.8,
+      "mean_ms": 56.6,
+      "served_by": {
+        "backup/echo": 300
+      },
+      "transport_errors": 0,
+      "upstream_attempts_on_failing_target": 8
+    }
+  }
+}

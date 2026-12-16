@@ -1,0 +1,29 @@
+# Benchmark config: deterministic test-double upstreams with injected faults.
+redis_url: ${REDIS_URL:-memory://}
+backoff_base_s: 0.05
+circuit:
+  failure_threshold: ${CIRCUIT_THRESHOLD:-3}
+  cooldown_s: 30
+
+providers:
+  echo: {type: echo}
+  backup: {type: echo}
+  flaky: {type: chaos, inner: echo, error_rate: 0.3, seed: 42}             # 30% fast 503s
+  dead: {type: chaos, inner: echo, error_rate: 1.0, mode: timeout, seed: 42}  # hangs until timeout
+
+routes:
+  echo: [{provider: echo, model: echo}]
+  flaky-no-fallback: {retries: 0, targets: [{provider: flaky, model: echo}]}
+  flaky-retry: {retries: 1, targets: [{provider: flaky, model: echo}]}
+  flaky-fallback: {retries: 1, targets: [{provider: flaky, model: echo}, {provider: backup, model: echo}]}
+  outage-fallback:
+    retries: 0
+    targets:
+      - {provider: dead, model: echo, timeout_s: 1.0}
+      - {provider: backup, model: echo}
+
+teams:
+  bench:
+    key_sha256: [4ec93c02bec3b9c42ee75e62dbf4fa195a3cd930774d62624fc2867f2215676d]  # sk-demo-loadtest
+    requests_per_minute: 1000000000
+    tokens_per_minute: 1000000000000

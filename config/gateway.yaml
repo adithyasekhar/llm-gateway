@@ -1,0 +1,93 @@
+# LLM gateway configuration. ${VAR:-default} reads an environment variable.
+redis_url: ${REDIS_URL:-memory://}        # memory:// = in-process Redis for local runs; redis://host:6379/0 in production
+default_max_tokens: 512
+backoff_base_s: 0.2
+circuit:
+  failure_threshold: ${CIRCUIT_THRESHOLD:-3}   # consecutive failures before a target is skipped
+  cooldown_s: 30
+
+providers:
+  bedrock-claude:   # Claude on Amazon Bedrock, via the official Anthropic SDK's Bedrock client
+    type: bedrock-anthropic
+    region: ${AWS_REGION:-us-east-2}
+    enabled: ${BEDROCK_ENABLED:-true}
+  bedrock:          # Amazon Nova and other Bedrock models, via the Converse API
+    type: bedrock
+    region: ${AWS_REGION:-us-east-2}
+    enabled: ${BEDROCK_ENABLED:-true}
+  databricks:       # Databricks Foundation Model APIs (pay-per-token)
+    type: databricks
+    profile: ${DATABRICKS_CONFIG_PROFILE:-aiml}
+    enabled: ${DATABRICKS_ENABLED:-true}
+  ollama:           # local open-weights models
+    type: ollama
+    base_url: ${OLLAMA_URL:-http://localhost:11434}
+  anthropic:        # Claude API directly; needs ANTHROPIC_API_KEY or `ant auth login`
+    type: anthropic
+    enabled: ${ANTHROPIC_ENABLED:-false}
+  openai:
+    type: openai
+    api_key_env: OPENAI_API_KEY
+    enabled: ${OPENAI_ENABLED:-false}
+  echo:             # instant test double
+    type: echo
+
+# Routes are the "model" names clients send. Each lists targets in fallback order.
+routes:
+  smart:
+    retries: 1
+    targets:
+      - {provider: bedrock-claude, model: anthropic.claude-haiku-5-5, timeout_s: 30}
+      - {provider: anthropic, model: claude-haiku-5-5, timeout_s: 30}
+      - {provider: databricks, model: databricks-llama-4-maverick, timeout_s: 30}
+      - {provider: ollama, model: gemma4, timeout_s: 180}
+  fast:
+    retries: 1
+    targets:
+      - {provider: bedrock, model: us.amazon.nova-micro-v1:0, timeout_s: 20}
+      - {provider: databricks, model: databricks-meta-llama-3-1-8b-instruct, timeout_s: 20}
+      - {provider: ollama, model: gemma4, timeout_s: 180}
+  open-weights:
+    - {provider: databricks, model: databricks-gpt-oss-120b, timeout_s: 60}
+    - {provider: databricks, model: databricks-meta-llama-3-3-70b-instruct, timeout_s: 60}
+    - {provider: ollama, model: gemma4, timeout_s: 180}
+  local:
+    - {provider: ollama, model: gemma4, timeout_s: 180}
+  echo:
+    - {provider: echo, model: echo}
+
+# API keys are stored as SHA-256 hashes (scripts/new_key.py makes one).
+# The three keys below are public demo keys (sk-demo-research, sk-demo-support, sk-demo-loadtest).
+teams:
+  research:
+    key_sha256: [556df7c4bcd0c781337b3dcad1ec8131cfeb417f6acf7ec293e190d6f55f0e13]
+    monthly_budget_usd: 5.00
+    requests_per_minute: 60
+    tokens_per_minute: 100000
+    routes: ["*"]
+  support:
+    key_sha256: [15b184c4c9b35a2f9a98a5d7c9120c45b6d2e759ed8bc2adc2ed744378a3e983]
+    monthly_budget_usd: 1.00
+    requests_per_minute: 5
+    tokens_per_minute: 20000
+    routes: [fast, local, echo]
+  loadtest:
+    key_sha256: [4ec93c02bec3b9c42ee75e62dbf4fa195a3cd930774d62624fc2867f2215676d]
+    requests_per_minute: 10000000
+    tokens_per_minute: 1000000000
+    routes: [echo]
+
+# USD per 1M tokens, keyed "provider/model".
+#   Bedrock Nova: AWS Price List API, us-east-2 on-demand (Dec 2026).
+#   Claude Haiku 5.5: Anthropic first-party rate; Bedrock's Marketplace rate may differ.
+#   Databricks: DBUs per 1M tokens from databricks.com pricing x $0.07/DBU (their US example rate).
+#   Ollama / echo: free (local).
+pricing:
+  bedrock-claude/anthropic.claude-haiku-5-5: {input_per_mtok: 0.10, output_per_mtok: 0.50}
+  anthropic/claude-haiku-5-5:                {input_per_mtok: 0.10, output_per_mtok: 0.50}
+  bedrock/us.amazon.nova-micro-v1:0:         {input_per_mtok: 0.035, output_per_mtok: 0.14}
+  bedrock/us.amazon.nova-lite-v1:0:          {input_per_mtok: 0.06, output_per_mtok: 0.24}
+  databricks/databricks-llama-4-maverick:            {input_per_mtok: 0.50, output_per_mtok: 1.50}
+  databricks/databricks-meta-llama-3-3-70b-instruct: {input_per_mtok: 0.50, output_per_mtok: 1.50}
+  databricks/databricks-meta-llama-3-1-8b-instruct:  {input_per_mtok: 0.15, output_per_mtok: 0.45}
+  databricks/databricks-gpt-oss-120b:                {input_per_mtok: 0.15, output_per_mtok: 0.60}
