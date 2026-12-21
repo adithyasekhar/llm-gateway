@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from .base import RETRYABLE_STATUS, Completion, Provider, ProviderError, split_system
+from .base import RETRYABLE_STATUS, Completion, Provider, ProviderError, StreamChunk, split_system
 
 BEDROCK_RETRYABLE = {"ThrottlingException", "ServiceUnavailableException", "InternalServerException",
                      "ModelNotReadyException", "ModelTimeoutException", "ServiceQuotaExceededException"}
@@ -22,27 +22,55 @@ class AnthropicMessagesProvider(Provider):
         self.name = name
         self._client = client
 
-    async def complete(self, model, messages, *, max_tokens, temperature, timeout):
-        import anthropic
-
+    @staticmethod
+    def _kwargs(model, messages, max_tokens) -> dict:
         system, msgs = split_system(messages)
         kwargs: dict = {"model": model, "max_tokens": max_tokens, "messages": msgs}
         if system:
             kwargs["system"] = system
+        return kwargs
+
+    def _error(self, e: Exception, timeout: float) -> ProviderError | None:
+        import anthropic
+
+        if isinstance(e, anthropic.RateLimitError):
+            return ProviderError(f"{self.name} rate limited", retryable=True, status=429)
+        if isinstance(e, anthropic.APIStatusError):
+            return ProviderError(f"{self.name} HTTP {e.status_code}: {str(e)[:200]}",
+                                 retryable=e.status_code in RETRYABLE_STATUS, status=e.status_code)
+        if isinstance(e, anthropic.APITimeoutError):
+            return ProviderError(f"{self.name} timed out after {timeout}s", retryable=True)
+        if isinstance(e, anthropic.APIConnectionError):
+            return ProviderError(f"{self.name} unreachable", retryable=True)
+        return None
+
+    async def complete(self, model, messages, *, max_tokens, temperature, timeout):
         try:
-            resp = await self._client.with_options(timeout=timeout).messages.create(**kwargs)
-        except anthropic.RateLimitError as e:
-            raise ProviderError(f"{self.name} rate limited", retryable=True, status=429) from e
-        except anthropic.APIStatusError as e:
-            raise ProviderError(f"{self.name} HTTP {e.status_code}: {str(e)[:200]}",
-                                retryable=e.status_code in RETRYABLE_STATUS, status=e.status_code) from e
-        except anthropic.APITimeoutError as e:
-            raise ProviderError(f"{self.name} timed out after {timeout}s", retryable=True) from e
-        except anthropic.APIConnectionError as e:
-            raise ProviderError(f"{self.name} unreachable", retryable=True) from e
+            resp = await self._client.with_options(timeout=timeout).messages.create(
+                **self._kwargs(model, messages, max_tokens))
+        except Exception as e:
+            mapped = self._error(e, timeout)
+            if mapped is None:
+                raise
+            raise mapped from e
         text = "".join(b.text for b in resp.content if b.type == "text")
         return Completion(text=text, input_tokens=resp.usage.input_tokens, output_tokens=resp.usage.output_tokens,
                           finish_reason=STOP_REASONS.get(resp.stop_reason, "stop"))
+
+    async def stream(self, model, messages, *, max_tokens, temperature, timeout):
+        try:
+            async with self._client.with_options(timeout=timeout).messages.stream(
+                    **self._kwargs(model, messages, max_tokens)) as s:
+                async for text in s.text_stream:
+                    yield StreamChunk(text=text)
+                final = await s.get_final_message()
+        except Exception as e:
+            mapped = self._error(e, timeout)
+            if mapped is None:
+                raise
+            raise mapped from e
+        yield StreamChunk(done=True, input_tokens=final.usage.input_tokens, output_tokens=final.usage.output_tokens,
+                          finish_reason=STOP_REASONS.get(final.stop_reason, "stop"))
 
     async def aclose(self):
         await self._client.close()
@@ -86,8 +114,13 @@ class BedrockConverseProvider(Provider):
         self._client = client
 
     async def complete(self, model, messages, *, max_tokens, temperature, timeout):
-        from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, EndpointConnectionError, \
-            ReadTimeoutError
+        from botocore.exceptions import (
+            BotoCoreError,
+            ClientError,
+            ConnectTimeoutError,
+            EndpointConnectionError,
+            ReadTimeoutError,
+        )
 
         system, msgs = split_system(messages)
         kwargs: dict = {"modelId": model,

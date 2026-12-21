@@ -5,6 +5,7 @@ import asyncio
 import random
 import time
 from dataclasses import asdict, dataclass
+from typing import AsyncIterator
 
 from opentelemetry import trace
 
@@ -12,6 +13,7 @@ from .circuit import CircuitBreaker
 from .config import Settings, Target
 from .metrics import Metrics
 from .providers import Completion, Provider, ProviderError
+from .providers.base import StreamChunk
 
 
 @dataclass
@@ -31,6 +33,18 @@ class Attempt:
 @dataclass
 class RouteResult:
     completion: Completion
+    target: Target
+    attempts: list[Attempt]
+
+    @property
+    def fell_back(self) -> bool:
+        return any(a.outcome != "ok" for a in self.attempts)
+
+
+@dataclass
+class StreamStart:
+    first: StreamChunk
+    rest: AsyncIterator[StreamChunk]
     target: Target
     attempts: list[Attempt]
 
@@ -62,8 +76,9 @@ class Router:
             self.metrics.upstream_latency.labels(a.provider).observe(a.latency_ms / 1000)
         self.metrics.set_circuit(f"{a.provider}/{a.model}", self.breaker.state(f"{a.provider}/{a.model}"))
 
-    async def complete(self, route_name: str, messages: list[dict], *, max_tokens: int,
-                       temperature: float | None) -> RouteResult:
+    async def _first_success(self, route_name: str, call, on_ok=None):
+        """Try each target of the route in order, with retries, backoff and the circuit breaker, until
+        `call(provider, target)` returns. Returns (value, target, attempts)."""
         route = self.settings.routes[route_name]
         attempts: list[Attempt] = []
         for target in route.targets:
@@ -81,10 +96,7 @@ class Router:
                         "gen_ai.system": target.provider, "gen_ai.request.model": target.model,
                         "gateway.attempt": i + 1}) as span:
                     try:
-                        c = await asyncio.wait_for(
-                            provider.complete(target.model, messages, max_tokens=max_tokens,
-                                              temperature=temperature, timeout=target.timeout_s),
-                            target.timeout_s + 1.0)
+                        value = await asyncio.wait_for(call(provider, target), target.timeout_s + 1.0)
                     except ProviderError as e:
                         err = e
                     except asyncio.TimeoutError:
@@ -96,11 +108,11 @@ class Router:
                         err = ProviderError(f"{target.provider} {type(e).__name__}: {e}", retryable=False)
                     else:
                         self.breaker.success(target.key)
-                        span.set_attributes({"gen_ai.usage.input_tokens": c.input_tokens,
-                                             "gen_ai.usage.output_tokens": c.output_tokens})
+                        if on_ok:
+                            span.set_attributes(on_ok(value))
                         self._record(attempts, Attempt(target.provider, target.model, "ok",
                                                        (time.perf_counter() - t0) * 1000))
-                        return RouteResult(c, target, attempts)
+                        return value, target, attempts
                     span.set_status(trace.StatusCode.ERROR, str(err)[:200])
                 self.breaker.failure(target.key)
                 self._record(attempts, Attempt(target.provider, target.model, "error",
@@ -110,3 +122,33 @@ class Router:
                 # Exponential backoff with jitter before retrying the same target.
                 await self._sleep(self.settings.backoff_base_s * (2 ** i) * random.uniform(0.5, 1.5))
         raise AllTargetsFailed(attempts)
+
+    async def complete(self, route_name: str, messages: list[dict], *, max_tokens: int,
+                       temperature: float | None) -> RouteResult:
+        def call(provider, target):
+            return provider.complete(target.model, messages, max_tokens=max_tokens, temperature=temperature,
+                                     timeout=target.timeout_s)
+
+        c, target, attempts = await self._first_success(
+            route_name, call, on_ok=lambda c: {"gen_ai.usage.input_tokens": c.input_tokens,
+                                               "gen_ai.usage.output_tokens": c.output_tokens})
+        return RouteResult(c, target, attempts)
+
+    async def start_stream(self, route_name: str, messages: list[dict], *, max_tokens: int,
+                           temperature: float | None) -> StreamStart:
+        """Open a stream on the first target that produces a first chunk. Retries and failover apply only up to
+        that point: once text has reached the client, another model can't take over without repeating it."""
+        async def call(provider, target):
+            gen = provider.stream(target.model, messages, max_tokens=max_tokens, temperature=temperature,
+                                  timeout=target.timeout_s)
+            try:
+                first = await gen.__anext__()
+            except StopAsyncIteration:
+                raise ProviderError(f"{target.provider} returned an empty stream", retryable=False) from None
+            except BaseException:
+                await gen.aclose()
+                raise
+            return first, gen
+
+        (first, gen), target, attempts = await self._first_success(route_name, call)
+        return StreamStart(first, gen, target, attempts)

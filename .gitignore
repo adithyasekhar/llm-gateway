@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 *.log
 .env
+.venv/
+.ruff_cache/
+deploy/terraform/.terraform/
+deploy/terraform/*.tfstate*

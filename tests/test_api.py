@@ -1,6 +1,5 @@
 """End-to-end behaviour of /v1/chat/completions: routing, failover, circuit breaking, budgets, limits."""
 from conftest import SUPPORT_KEY, Scripted, chat, fatal, make_settings, retryable
-
 from gateway.circuit import CircuitBreaker
 from gateway.providers.base import Provider
 
@@ -80,7 +79,6 @@ async def test_auth_and_request_validation(build):
     assert (await c.post("/v1/chat/completions", json={"model": "smart", "messages": []})).status_code in (401, 422)
     assert (await chat(c, model="nope")).status_code == 404
     assert (await chat(c, key=SUPPORT_KEY, model="smart")).json()["error"]["code"] == "model_not_allowed"
-    assert (await chat(c, stream=True)).status_code == 400
 
 
 async def test_budget_blocks_team_once_spent(build):

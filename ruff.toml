@@ -1,0 +1,12 @@
+line-length = 125
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E702"]   # a few tests put two tiny statements on one line on purpose
+
+[lint.isort]
+known-first-party = ["gateway", "conftest"]
+
+[lint.per-file-ignores]
+"scripts/make_dashboard.py" = ["E501", "E741"]   # a dashboard JSON written out as Python literals

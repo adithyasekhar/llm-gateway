@@ -59,6 +59,9 @@ class CircuitConfig(BaseModel):
 
 
 class Settings(BaseModel):
+    # Where rate limits and budgets live: memory:// (in-process Redis), redis://host:6379/0, or
+    # dynamodb://TABLE[?region=...]. `redis_url` is the older name and is still accepted.
+    store_url: str | None = None
     redis_url: str = "memory://"
     default_max_tokens: int = 512
     backoff_base_s: float = 0.2
@@ -75,6 +78,10 @@ class Settings(BaseModel):
                 if t.provider not in self.providers:
                     raise ValueError(f"route {name!r} uses unknown provider {t.provider!r}")
         return self
+
+    @property
+    def state_store(self) -> str:
+        return self.store_url or self.redis_url
 
     def price(self, provider: str, model: str) -> Price:
         return self.pricing.get(f"{provider}/{model}") or self.pricing.get(model) or Price()

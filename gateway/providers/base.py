@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import AsyncIterator
 
 # HTTP statuses worth retrying on the same upstream: timeouts, conflicts, throttling, server errors.
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
@@ -13,6 +14,16 @@ class Completion:
     input_tokens: int
     output_tokens: int
     finish_reason: str = "stop"
+
+
+@dataclass
+class StreamChunk:
+    """One piece of a streamed answer. The last chunk has done=True and carries usage and finish_reason."""
+    text: str = ""
+    done: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    finish_reason: str | None = None
 
 
 class ProviderError(Exception):
@@ -44,6 +55,15 @@ class Provider:
     async def complete(self, model: str, messages: list[dict], *, max_tokens: int,
                        temperature: float | None, timeout: float) -> Completion:
         raise NotImplementedError
+
+    async def stream(self, model: str, messages: list[dict], *, max_tokens: int, temperature: float | None,
+                     timeout: float) -> AsyncIterator[StreamChunk]:
+        """Default for providers without native streaming: the whole answer as one chunk."""
+        c = await self.complete(model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+        if c.text:
+            yield StreamChunk(text=c.text)
+        yield StreamChunk(done=True, input_tokens=c.input_tokens, output_tokens=c.output_tokens,
+                          finish_reason=c.finish_reason)
 
     async def aclose(self) -> None:
         return None

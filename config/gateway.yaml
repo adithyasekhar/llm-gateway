@@ -1,5 +1,8 @@
 # LLM gateway configuration. ${VAR:-default} reads an environment variable.
-redis_url: ${REDIS_URL:-memory://}        # memory:// = in-process Redis for local runs; redis://host:6379/0 in production
+# Rate-limit and budget state: memory:// (in-process Redis, local runs), redis://host:6379/0 (containers),
+# dynamodb://TABLE?region=us-east-2 (serverless on AWS).
+store_url: ${STORE_URL:-}                 # empty: use redis_url
+redis_url: ${REDIS_URL:-memory://}
 default_max_tokens: 512
 backoff_base_s: 0.2
 circuit:

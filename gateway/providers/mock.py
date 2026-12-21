@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import random
 
-from .base import Completion, Provider, ProviderError
+from .base import Completion, Provider, ProviderError, StreamChunk
 
 
 class EchoProvider(Provider):
@@ -19,6 +19,12 @@ class EchoProvider(Provider):
         return Completion(text=" ".join(words[:max_tokens]),
                           input_tokens=sum(len(m["content"].split()) for m in messages),
                           output_tokens=min(len(words), max_tokens))
+
+    async def stream(self, model, messages, *, max_tokens, temperature, timeout):
+        c = await self.complete(model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+        for i, word in enumerate(c.text.split()):
+            yield StreamChunk(text=word if i == 0 else " " + word)
+        yield StreamChunk(done=True, input_tokens=c.input_tokens, output_tokens=c.output_tokens)
 
 
 class ChaosProvider(Provider):
@@ -37,7 +43,7 @@ class ChaosProvider(Provider):
         self.latency_ms = latency_ms
         self._rng = random.Random(seed)
 
-    async def complete(self, model, messages, *, max_tokens, temperature, timeout):
+    async def _maybe_fail(self, timeout):
         if self.latency_ms:
             await asyncio.sleep(self.latency_ms / 1000)
         if self._rng.random() < self.error_rate:
@@ -45,5 +51,14 @@ class ChaosProvider(Provider):
                 await asyncio.sleep(timeout)
                 raise ProviderError(f"{self.name} timed out after {timeout}s (injected)", retryable=True)
             raise ProviderError(f"{self.name} HTTP 503 (injected)", retryable=True, status=503)
+
+    async def complete(self, model, messages, *, max_tokens, temperature, timeout):
+        await self._maybe_fail(timeout)
         return await self.inner.complete(model, messages, max_tokens=max_tokens, temperature=temperature,
                                          timeout=timeout)
+
+    async def stream(self, model, messages, *, max_tokens, temperature, timeout):
+        await self._maybe_fail(timeout)  # faults land before the first token, where failover still works
+        async for chunk in self.inner.stream(model, messages, max_tokens=max_tokens, temperature=temperature,
+                                             timeout=timeout):
+            yield chunk

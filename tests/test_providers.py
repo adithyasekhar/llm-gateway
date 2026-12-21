@@ -179,3 +179,80 @@ def test_shipped_config_is_valid():
     s = load_settings("config/gateway.yaml")
     assert {"smart", "fast", "local", "echo"} <= set(s.routes)
     assert s.price("databricks", "databricks-llama-4-maverick").output_per_mtok == 1.5
+
+
+# --- streaming wire formats -------------------------------------------------------------------------------------
+
+async def collect(gen):
+    return [c async for c in gen]
+
+
+async def test_openai_compatible_stream_parses_sse_and_usage():
+    sse = "".join(f"data: {json.dumps(d)}\n\n" for d in [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": "Hel"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": [{"type": "reasoning", "summary": []},
+                                                        {"type": "text", "text": "lo"}]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
+        {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
+    ]) + "data: [DONE]\n\n"
+    seen = {}
+
+    def handler(req):
+        seen.update(json.loads(req.content))
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    p = OpenAICompatProvider("databricks", "https://x/serving-endpoints", lambda: {}, client=mock_client(handler))
+    chunks = await collect(p.stream("m", MSGS, max_tokens=5, temperature=None, timeout=5))
+    assert "".join(c.text for c in chunks) == "Hello"
+    assert chunks[-1].done and (chunks[-1].input_tokens, chunks[-1].output_tokens) == (7, 2)
+    assert chunks[-1].finish_reason == "length"
+    assert seen["stream"] is True and seen["stream_options"] == {"include_usage": True}
+
+
+async def test_ollama_stream_parses_ndjson():
+    lines = [{"message": {"content": "a"}, "done": False}, {"message": {"content": "b"}, "done": False},
+             {"message": {"content": ""}, "done": True, "prompt_eval_count": 4, "eval_count": 2, "done_reason": "stop"}]
+    body = "\n".join(json.dumps(x) for x in lines) + "\n"
+    p = OllamaProvider("ollama", client=mock_client(lambda req: httpx.Response(200, text=body)))
+    chunks = await collect(p.stream("gemma", MSGS, max_tokens=5, temperature=None, timeout=5))
+    assert [c.text for c in chunks if not c.done] == ["a", "b"]
+    assert chunks[-1].done and (chunks[-1].input_tokens, chunks[-1].output_tokens) == (4, 2)
+
+
+@pytest.mark.parametrize("status,retryable", [(401, False), (503, True)])
+async def test_stream_http_errors_are_classified_before_any_chunk(status, retryable):
+    p = OllamaProvider("ollama", client=mock_client(lambda req: httpx.Response(status, text="nope")))
+    with pytest.raises(ProviderError) as e:
+        await collect(p.stream("gemma", MSGS, max_tokens=5, temperature=None, timeout=5))
+    assert e.value.retryable is retryable and e.value.status == status
+
+
+class FakeStream:
+    def __init__(self, pieces, final):
+        self.pieces, self.final = pieces, final
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    @property
+    async def text_stream(self):
+        for p in self.pieces:
+            yield p
+
+    async def get_final_message(self):
+        return self.final
+
+
+async def test_anthropic_stream_maps_text_usage_and_stop_reason():
+    final = SimpleNamespace(usage=SimpleNamespace(input_tokens=9, output_tokens=3), stop_reason="max_tokens")
+    fake = FakeAnthropic(None)
+    fake.messages.stream = lambda **kw: (fake.messages.__dict__.update(kwargs=kw), FakeStream(["Hi", "!"], final))[1]
+    chunks = await collect(AnthropicMessagesProvider("anthropic", fake).stream(
+        "claude-haiku-5-5", MSGS, max_tokens=50, temperature=0.2, timeout=5))
+    assert [c.text for c in chunks[:-1]] == ["Hi", "!"]
+    assert chunks[-1].done and chunks[-1].finish_reason == "length" and chunks[-1].output_tokens == 3
+    assert fake.messages.kwargs["system"] == "be brief" and "temperature" not in fake.messages.kwargs
