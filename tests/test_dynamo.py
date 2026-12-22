@@ -59,14 +59,22 @@ async def test_server_clock_path_works(table):
 class AtomicCalls:
     """moto's in-memory backend is not thread-safe, but real DynamoDB applies each conditional write atomically.
     Serialising individual API calls restores that guarantee while threads still interleave between the read
-    and the conditional write, which is the race optimistic concurrency has to handle."""
+    and the conditional write, which is the race optimistic concurrency has to handle.
 
-    def __init__(self, table):
+    With `barrier`, each thread's first read waits until every thread has read, so they all start from the same
+    version and the race happens on any machine, however the scheduler runs the threads."""
+
+    def __init__(self, table, barrier: threading.Barrier | None = None):
         self._t, self._lock, self.conflicts = table, threading.Lock(), 0
+        self._barrier, self._seen = barrier, threading.local()
 
     def get_item(self, **kw):
         with self._lock:
-            return self._t.get_item(**kw)
+            item = self._t.get_item(**kw)
+        if self._barrier is not None and not getattr(self._seen, "done", False):
+            self._seen.done = True
+            self._barrier.wait(timeout=30)
+        return item
 
     def put_item(self, **kw):
         from botocore.exceptions import ClientError
@@ -81,7 +89,7 @@ class AtomicCalls:
 
 def test_concurrent_replicas_never_overspend(table):
     """Eight 'replicas' race for a 20-request bucket. Optimistic concurrency must admit exactly 20."""
-    atomic = AtomicCalls(table)
+    atomic = AtomicCalls(table, barrier=threading.Barrier(8))
     rl = DynamoRateLimiter(atomic, clock=lambda: 0)  # frozen clock: no refill during the race
     admitted, lock = [], threading.Lock()
 
@@ -98,7 +106,7 @@ def test_concurrent_replicas_never_overspend(table):
         th.join()
     assert sum(admitted) == 20 and len(admitted) == 80
     assert int(table.get_item(Key={"pk": "rl#t"})["Item"]["ver"]) == 20  # one successful write per admission
-    assert atomic.conflicts > 0  # the race really happened (typically 30-50 retried conflicts)
+    assert atomic.conflicts >= 7  # all eight read version 0 first, so at least seven first writes lost the race
 
 
 async def test_budget_charges_per_month(table):
