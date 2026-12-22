@@ -6,17 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Literal
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, field_validator
+from redis.exceptions import RedisError
 
 from .circuit import CircuitBreaker
 from .config import Settings, Team, load_settings
@@ -26,6 +29,9 @@ from .limits import BudgetTracker, RateLimiter, estimate_tokens
 from .metrics import Metrics, setup_tracing
 from .providers import Provider, build_providers
 from .router import AllTargetsFailed, Router
+
+log = logging.getLogger("gateway")
+STORE_ERRORS = (RedisError, BotoCoreError, ClientError, ConflictError)  # Redis or DynamoDB can't be used right now
 
 
 class ChatMessage(BaseModel):
@@ -74,8 +80,14 @@ def make_redis(url: str):
 
         return fakeredis.FakeAsyncRedis(decode_responses=True)
     import redis.asyncio as aioredis
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
 
-    return aioredis.from_url(url, decode_responses=True)
+    # Explicit, because the defaults differ between redis-py versions. Timeouts: a host that stops answering must fail
+    # a request, not hang it, and still leave room for a burst of new connections. No retries: a charge that timed out
+    # may have been applied, and sending it again would bill the team twice.
+    return aioredis.from_url(url, decode_responses=True, socket_connect_timeout=5, socket_timeout=5,
+                             retry=Retry(NoBackoff(), 0))
 
 
 def create_app(settings: Settings | None = None, providers: dict[str, Provider] | None = None,
@@ -109,6 +121,16 @@ def create_app(settings: Settings | None = None, providers: dict[str, Provider] 
     app.state.settings = settings
     app.state.metrics = metrics
     tracer = trace.get_tracer("llm-gateway")
+
+    async def store_unavailable(request: Request, exc: Exception):
+        """Limits and budgets can't be checked, so refuse rather than spend without a limit."""
+        log.error("state store unavailable: %s: %s", type(exc).__name__, exc)
+        metrics.store_errors.labels("check").inc()
+        return error(503, "state_store_unavailable", "Rate limits and budgets can't be checked right now. "
+                     "Retry shortly.", headers={"retry-after": "2"})
+
+    for exc_type in STORE_ERRORS:
+        app.add_exception_handler(exc_type, store_unavailable)
 
     async def authenticate(request: Request) -> tuple[str, Team] | None:
         header = request.headers.get("authorization", "")
@@ -211,11 +233,9 @@ def create_app(settings: Settings | None = None, providers: dict[str, Provider] 
                 result = await app.state.router.complete(body.model, messages, max_tokens=max_tokens,
                                                          temperature=body.temperature)
             except AllTargetsFailed as e:
-                await limiter.adjust(team_name, team.tokens_per_minute, -est)  # refund the reservation
+                await correct_tokens(team_name, team, -est)  # refund the reservation
                 span.set_status(trace.StatusCode.ERROR, "all upstreams failed")
-                return done("upstream_failed", error(502, "upstream_unavailable",
-                                                     "Every upstream for this route failed.",
-                                                     attempts=[a.public() for a in e.attempts]))
+                return done("rejected" if e.rejected else "upstream_failed", failed(e))
 
             c, target = result.completion, result.target
             cost = await settle(team_name, team, target, c.input_tokens, c.output_tokens, est)
@@ -236,13 +256,33 @@ def create_app(settings: Settings | None = None, providers: dict[str, Provider] 
             }
             return done("ok", JSONResponse(payload, headers={**rl_headers, "x-gateway-served-by": target.key}))
 
+    def failed(e: AllTargetsFailed) -> JSONResponse:
+        attempts = [a.public() for a in e.attempts]
+        if e.rejected:  # a 4xx, so that clients don't keep retrying a request that can't succeed
+            return error(400, "request_rejected", "The models on this route refused the request, for example because "
+                         "the prompt is too long. See attempts.", attempts=attempts)
+        return error(502, "upstream_unavailable", "Every upstream for this route failed.", attempts=attempts)
+
+    async def correct_tokens(team_name: str, team: Team, delta: int) -> None:
+        """Runs after the upstream was called: a store failure here must not cost the client its answer."""
+        try:
+            await app.state.limiter.adjust(team_name, team.tokens_per_minute, delta)
+        except STORE_ERRORS as e:
+            metrics.store_errors.labels("adjust").inc()
+            log.warning("token bucket of team %s not corrected by %d: %s", team_name, delta, e)
+
     async def settle(team_name: str, team: Team, target, input_tokens: int, output_tokens: int, est: int) -> float:
         """Charge the budget and correct the token bucket from the estimate to real usage. Returns the cost."""
         price = settings.price(target.provider, target.model)
         cost = (input_tokens * price.input_per_mtok + output_tokens * price.output_per_mtok) / 1e6
         if cost:
-            metrics.budget_spent.labels(team_name).set(await app.state.budget.charge(team_name, cost))
-        await app.state.limiter.adjust(team_name, team.tokens_per_minute, input_tokens + output_tokens - est)
+            try:
+                metrics.budget_spent.labels(team_name).set(await app.state.budget.charge(team_name, cost))
+            except STORE_ERRORS as e:
+                metrics.store_errors.labels("charge").inc()
+                metrics.unrecorded_cost.labels(team_name).inc(cost)
+                log.error("cost not recorded: team=%s usd=%.8f: %s", team_name, cost, e)
+        await correct_tokens(team_name, team, input_tokens + output_tokens - est)
         metrics.tokens.labels(team_name, target.provider, "input").inc(input_tokens)
         metrics.tokens.labels(team_name, target.provider, "output").inc(output_tokens)
         metrics.cost.labels(team_name, target.provider).inc(cost)
@@ -259,11 +299,10 @@ def create_app(settings: Settings | None = None, providers: dict[str, Provider] 
             start = await app.state.router.start_stream(body.model, messages, max_tokens=max_tokens,
                                                         temperature=body.temperature)
         except AllTargetsFailed as e:
-            await app.state.limiter.adjust(team_name, team.tokens_per_minute, -est)
+            await correct_tokens(team_name, team, -est)
             span.set_status(trace.StatusCode.ERROR, "all upstreams failed")
-            finish("upstream_failed")
-            return error(502, "upstream_unavailable", "Every upstream for this route failed.",
-                         attempts=[a.public() for a in e.attempts])
+            finish("rejected" if e.rejected else "upstream_failed")
+            return failed(e)
         target = start.target
         if start.fell_back:
             metrics.fallbacks.labels(body.model, target.provider).inc()

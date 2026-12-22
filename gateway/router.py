@@ -54,9 +54,11 @@ class StreamStart:
 
 
 class AllTargetsFailed(Exception):
-    def __init__(self, attempts: list[Attempt]):
+    """`rejected`: every target that was asked refused the request itself, so sending it again won't help."""
+
+    def __init__(self, attempts: list[Attempt], rejected: bool = False):
         super().__init__("all upstream targets failed")
-        self.attempts = attempts
+        self.attempts, self.rejected = attempts, rejected
 
 
 class Router:
@@ -81,6 +83,7 @@ class Router:
         `call(provider, target)` returns. Returns (value, target, attempts)."""
         route = self.settings.routes[route_name]
         attempts: list[Attempt] = []
+        faults: list[bool] = []
         for target in route.targets:
             provider = self.providers[target.provider]
             if not provider.enabled:
@@ -114,14 +117,18 @@ class Router:
                                                        (time.perf_counter() - t0) * 1000))
                         return value, target, attempts
                     span.set_status(trace.StatusCode.ERROR, str(err)[:200])
-                self.breaker.failure(target.key)
+                faults.append(err.caller_fault)
+                if err.caller_fault:  # not an outage: one team's bad prompts must not switch the model off for all
+                    self.breaker.release(target.key)
+                else:
+                    self.breaker.failure(target.key)
                 self._record(attempts, Attempt(target.provider, target.model, "error",
                                                (time.perf_counter() - t0) * 1000, str(err)[:300]))
                 if not err.retryable or i == route.retries or self.breaker.state(target.key) != "closed":
                     break
                 # Exponential backoff with jitter before retrying the same target.
                 await self._sleep(self.settings.backoff_base_s * (2 ** i) * random.uniform(0.5, 1.5))
-        raise AllTargetsFailed(attempts)
+        raise AllTargetsFailed(attempts, rejected=bool(faults) and all(faults))
 
     async def complete(self, route_name: str, messages: list[dict], *, max_tokens: int,
                        temperature: float | None) -> RouteResult:

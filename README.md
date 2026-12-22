@@ -7,7 +7,7 @@
 ![Terraform](https://img.shields.io/badge/Terraform-IaC-7B42BC?logo=terraform&logoColor=white)
 ![Databricks](https://img.shields.io/badge/Databricks-Foundation%20Model%20APIs-FF3621?logo=databricks&logoColor=white)
 ![Prometheus](https://img.shields.io/badge/Prometheus%20%2B%20Grafana-metrics-E6522C?logo=prometheus&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-70%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-79%20passing-brightgreen)
 
 One OpenAI-compatible endpoint that every LLM call in a company goes through. Teams get their own API keys,
 monthly budgets and rate limits. Each "model" a client asks for is a **route**: an ordered list of upstream
@@ -176,6 +176,24 @@ gateway re-reads every 5 minutes, so `scripts/new_key.py --team research --secre
 without a redeploy. If a refresh fails (a malformed edit, throttling) the last good keys stay in force; if the
 secret can't be read at startup, the gateway refuses to start rather than run with the public demo keys.
 
+## Failure scenarios
+
+[`tests/test_live.py`](tests/test_live.py) runs real gateway processes, a Redis server they share, and two model
+providers over HTTP, then breaks them while requests are in flight. The first run found three problems, now fixed:
+
+| What happens | Before | Now |
+|---|---|---|
+| One team keeps sending prompts that are too long | Counted as an outage: the model was switched off for every team | Only that team gets an error (400, so clients don't retry); others are unaffected |
+| Redis goes down | Raw 500 errors | A clear 503 with `Retry-After`, no money spent, normal again as soon as Redis is back |
+| Redis dies while the model is answering | The paid answer was lost | The client gets it; the cost that couldn't be recorded is logged and counted in `gateway_unrecorded_cost_usd_total` |
+| Redis accepts connections but never answers | Not tested | 503 after 5 seconds |
+| A provider fails and recovers under steady traffic | No failed requests | No failed requests |
+| 60 calls at once on two replicas, limit 20 a minute | Limit held | Limit held; another team's calls all pass |
+| A budget runs out during a burst | Stops within the calls in flight | Same |
+| A user closes the tab mid-answer | Provider told to stop, partial cost charged | Same |
+
+Redis in these tests is fakeredis's engine behind a small single-threaded server, not the real program.
+
 ## Observability
 
 `GET /metrics` exports Prometheus series, and [`deploy/grafana/dashboards/llm-gateway.json`](deploy/grafana/dashboards/llm-gateway.json)
@@ -199,7 +217,7 @@ Every request is an OpenTelemetry trace (`gateway.request`, then one `upstream.a
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                                    # 70 tests, no network or cloud credentials needed
+pytest                                    # 79 tests, no network or cloud credentials needed
 
 # Local: in-process Redis, whichever providers have credentials
 #   Databricks: `databricks auth login --profile aiml`   AWS: `aws login`   Ollama: running locally
@@ -279,7 +297,7 @@ bench/                benchmark + live-run scripts and their results
 deploy/               docker-compose, Prometheus, Grafana provisioning and dashboard
 deploy/terraform/     ECR, DynamoDB, Secrets Manager, Lambda + streaming function URL, least-privilege IAM
 scripts/              deploy.ps1 / destroy.ps1, new_key.py (issue and revoke keys), make_dashboard.py
-tests/                70 tests: API, streaming, Lua scripts, DynamoDB store under concurrency, Secrets Manager keys,
+tests/                79 tests: API, streaming, Lua scripts, DynamoDB store under concurrency, Secrets Manager keys,
                       circuit breaker, each provider's request/response/stream mapping
 .github/workflows/    CI: ruff, pytest, terraform fmt/validate, Docker build + container smoke test
 ```

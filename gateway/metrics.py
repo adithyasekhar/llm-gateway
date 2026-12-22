@@ -25,6 +25,11 @@ class Metrics:
                                  ["route", "served_by"], registry=r)
         self.tokens = Counter("gateway_tokens_total", "Tokens used", ["team", "provider", "direction"], registry=r)
         self.cost = Counter("gateway_cost_usd_total", "Estimated spend in USD", ["team", "provider"], registry=r)
+        self.store_errors = Counter("gateway_store_errors_total", "Redis or DynamoDB calls that failed",
+                                    ["operation"], registry=self.registry)
+        self.unrecorded_cost = Counter("gateway_unrecorded_cost_usd_total",
+                                       "Spend that could not be added to a team's budget", ["team"],
+                                       registry=self.registry)
         self.budget_spent = Gauge("gateway_budget_spent_usd", "Spend this month", ["team"], registry=r)
         self.budget_limit = Gauge("gateway_budget_limit_usd", "Monthly budget", ["team"], registry=r)
         self.circuit = Gauge("gateway_circuit_state", "Circuit state per target: 0 closed, 1 half-open, 2 open",

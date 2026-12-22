@@ -39,6 +39,11 @@ class ProviderError(Exception):
         self.retryable = retryable
         self.status = status
 
+    @property
+    def caller_fault(self) -> bool:
+        """The upstream is fine; it refused this particular request (a prompt that doesn't fit, a bad parameter)."""
+        return self.status in (400, 413, 422)
+
 
 def http_error(provider: str, status: int, body: str) -> ProviderError:
     return ProviderError(f"{provider} HTTP {status}: {body[:200]}", retryable=status in RETRYABLE_STATUS,
